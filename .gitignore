@@ -5,3 +5,6 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Generated demo voiceover intermediates (regenerate with demo/generate_voiceover.py)
+demo/audio/
