@@ -85,6 +85,28 @@ async function fetchYahooPrices(symbol, doFetch) {
   return lastFailure;
 }
 
+// Stooq's verification sets a 7-day cookie, so it only needs to be earned
+// ONCE — yet a watchlist/portfolio load fires several fetchPrices calls at
+// once, each seeing a challenge. Mining the proof-of-work five times over
+// (each mining loop competes for the main thread) is what made the sidebar
+// crawl. Share one in-flight verification per fetch function: concurrent
+// callers await the same promise, and a successful one is cached for the
+// rest of the page's life. Failures are cleared so a later call can retry.
+const verificationByFetch = new WeakMap();
+async function verifyStooqOnce(challenge, doFetch) {
+  let pending = verificationByFetch.get(doFetch);
+  if (!pending) {
+    pending = (async () => {
+      const nonce = await solveChallenge(challenge);
+      return nonce !== null && (await verifyWithStooq(challenge, nonce, doFetch));
+    })();
+    verificationByFetch.set(doFetch, pending);
+  }
+  const verified = await pending;
+  if (!verified) verificationByFetch.delete(doFetch);
+  return verified;
+}
+
 async function fetchStooqPrices(symbol, { doFetch, sleep, cacheKey, useCache, cacheDeps }) {
     const url = csvUrl(symbol);
     let response = await fetchCsvWithRetry(url, doFetch, sleep);
@@ -110,8 +132,7 @@ async function fetchStooqPrices(symbol, { doFetch, sleep, cacheKey, useCache, ca
           return { ok: false, reason: "http_error", detail: `HTTP ${response.status}` };
         }
       }
-      const nonce = await solveChallenge(challenge);
-      if (nonce === null || !(await verifyWithStooq(challenge, nonce, doFetch))) {
+      if (!(await verifyStooqOnce(challenge, doFetch))) {
         return { ok: false, reason: "challenge_failed", detail: "Stooq's browser-verification challenge could not be completed." };
       }
       // The 7-day auth cookie is now set (credentials: "include"); refetch.

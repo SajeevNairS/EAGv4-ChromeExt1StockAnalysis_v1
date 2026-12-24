@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fetchTickerMap, fetchSubmissions, fetchConcept, padCik } from "../src/sources/sec-source.js";
+import { fetchTickerMap, fetchSubmissions, fetchConcept, padCik, lookupTicker } from "../src/sources/sec-source.js";
 
 function fakeStorage() {
   const map = new Map();
@@ -69,6 +69,27 @@ test("submissions zips recent arrays index-wise", async () => {
   assert.equal(r.data.filings[0].form, "10-K");
   assert.deepEqual(r.data.filings[1].items, ["303.03"]);
 });
+test("lookupTicker resolves a listed stock to its CIK", () => {
+  const map = { AAPL: { cik: "0000320193", name: "Apple Inc." } };
+  assert.deepEqual(lookupTicker(map, "aapl"), { ticker: "AAPL", cik: "0000320193", name: "Apple Inc.", priceOnly: false });
+});
+
+test("lookupTicker returns a price-only company for an ETF absent from the SEC list (SPYM)", () => {
+  // SPYM/QQQ/VOO/VTI are trust series with no per-ticker CIK/XBRL, so they
+  // must not be rejected as "not found" before prices are tried.
+  const map = { AAPL: { cik: "0000320193", name: "Apple Inc." }, SPY: { cik: "0001156351", name: "SPDR S&P 500 ETF Trust" } };
+  for (const etf of ["SPYM", "QQQ", "VOO", "VTI"]) {
+    assert.deepEqual(lookupTicker(map, etf), { ticker: etf, cik: null, name: etf, priceOnly: true });
+  }
+  assert.deepEqual(lookupTicker(map, " spym "), { ticker: "SPYM", cik: null, name: "SPYM", priceOnly: true });
+});
+
+test("lookupTicker returns null only for a blank symbol", () => {
+  assert.equal(lookupTicker({}, "  "), null);
+  assert.equal(lookupTicker({}, ""), null);
+  assert.equal(lookupTicker(undefined, "SPYM").priceOnly, true);
+});
+
 test("padCik pads and strips non-digits", () => {
   assert.equal(padCik(320193), "0000320193");
   assert.equal(padCik("0000320193"), "0000320193");

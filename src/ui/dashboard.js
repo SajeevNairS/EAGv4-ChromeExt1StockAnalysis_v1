@@ -1,5 +1,6 @@
 // Equity Lens dashboard — vanilla ES modules, inline-SVG charts, no dependencies.
 import { formatPct, formatMoney, formatCompact, formatDate, formatNumber, formatShares, escapeHtml } from "../lib/format.js";
+import { priceChart, priceChartPoints, nearestPricePoint, PRICE_CHART_PLOT } from "../lib/price-chart.js";
 import { dailyReturns, yearlyReturns, monthlyMatrix, topMoves, priceReturn } from "../lib/returns.js";
 import { monthAverages, quarterAverages, quarterlyRanking, seasonalityNote, monthName } from "../lib/seasonality.js";
 import { momentumSummary } from "../lib/technicals.js";
@@ -8,14 +9,27 @@ import { growthVsValuation } from "../lib/valuation.js";
 import { runDCF, scenarioInputs, marginOfSafety, sensitivityMatrix } from "../lib/dcf.js";
 import { comparePeers } from "../lib/peers.js";
 import { addHolding, updateHolding, removeHolding, portfolioTotals } from "../lib/portfolio.js";
+import { importPortfolioCsv, PORTFOLIO_CSV_TEMPLATE } from "../lib/portfolio-csv.js";
+import { addWatchlistItem, removeWatchlistItem, mergeWatchlistCsv, watchlistQuote, sparklineSvg, normalizeWatchlist, WATCHLIST_CSV_TEMPLATE } from "../lib/watchlist.js";
 import { fetchPrices } from "../sources/price-source.js";
-import { fetchTickerMap, fetchSubmissions } from "../sources/sec-source.js";
+import { fetchTickerMap, fetchSubmissions, lookupTicker } from "../sources/sec-source.js";
 import { assembleFundamentals } from "../sources/fundamentals.js";
 import { loadDemoPrices, loadDemoTickerMap, assembleDemoFundamentals, loadDemoSubmissions, getSettings } from "../sources/demo.js";
 import { loadPortfolio, savePortfolio } from "../sources/portfolio-store.js";
+import { loadWatchlist, saveWatchlist } from "../sources/watchlist-store.js";
+import { fetchMovers } from "../sources/movers-source.js";
+import { mapBatched } from "../lib/batch.js";
+
+// Price quotes load in batches of this many concurrent calls: enough to
+// keep the network busy, few enough not to trip Stooq/Yahoo throttling
+// (see src/lib/batch.js).
+const QUOTE_BATCH_SIZE = 5;
 
 const $ = (id) => document.getElementById(id);
-const state = { ticker: null, candles: [], priceSource: null, fundamentals: null, computed: null, health: null, momentum: null, company: {}, demo: false, peersLoadedFor: null, holdings: [] };
+const state = { ticker: null, candles: [], priceSource: null, fundamentals: null, computed: null, health: null, momentum: null, company: {}, demo: false, peersLoadedFor: null, holdings: [], watchlist: [] };
+let watchlistRenderToken = 0;
+let moversRenderToken = 0;
+let watchlistCollapsed = false;
 let peersCache = null;
 
 function showBanner(message, kind = "") {
@@ -80,22 +94,58 @@ function yearlyBars(yearly) {
   return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Yearly returns">${bars}<line x1="${padL}" x2="${W - padR}" y1="${zeroY}" y2="${zeroY}" stroke="#94a3b8" stroke-dasharray="4 4"/></svg>`;
 }
 
-function priceChart(candles) {
-  const sorted = [...candles].sort((a, b) => (a.date < b.date ? -1 : 1));
-  if (sorted.length < 2) return `<p class="muted">No price history.</p>`;
-  const step = Math.max(1, Math.floor(sorted.length / 140));
-  const pts = sorted.filter((_, i) => i % step === 0);
-  const W = 760, H = 220, padL = 56, padR = 14, padT = 14, padB = 28;
-  const min = Math.min(...pts.map((c) => c.close)) * 0.995;
-  const max = Math.max(...pts.map((c) => c.close)) * 1.005;
-  const x = (i) => padL + (i / Math.max(1, pts.length - 1)) * (W - padL - padR);
-  const y = (v) => padT + (1 - (v - min) / (max - min || 1)) * (H - padT - padB);
-  const path = pts.map((c, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(c.close).toFixed(1)}`).join(" ");
-  const area = `${path} L${x(pts.length - 1)},${H - padB} L${x(0)},${H - padB} Z`;
-  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Price history"><path d="${area}" fill="rgba(13,148,136,.12)"/><path d="${path}" fill="none" stroke="#0d9488" stroke-width="2.5"/>
-    <text x="${padL - 6}" y="${y(max) + 4}" text-anchor="end" class="axis-label">${formatMoney(max, 0)}</text>
-    <text x="${padL - 6}" y="${y(min) + 4}" text-anchor="end" class="axis-label">${formatMoney(min, 0)}</text>
-    <text x="${W - padR}" y="${y(pts[pts.length - 1].close) - 8}" text-anchor="end" class="axis-label" font-weight="700">${formatDate(pts[pts.length - 1].date)}</text></svg>`;
+// priceChart lives in ../lib/price-chart.js (pure, unit-tested) — it draws
+// labelled X (date) and Y (dollar) axes with gridlines. The hover readout
+// below snaps the pointer to the nearest plotted daily bar and shows its
+// date and close (daily bars carry a date, not an intraday time).
+function priceHoverSubHtml(point) {
+  const parts = [];
+  if (Number.isFinite(point.open) && Number.isFinite(point.high) && Number.isFinite(point.low)) {
+    parts.push(`O ${formatMoney(point.open)} · H ${formatMoney(point.high)} · L ${formatMoney(point.low)}`);
+  }
+  if (Number.isFinite(point.volume)) parts.push(`Vol ${formatNumber(point.volume)}`);
+  return parts.length ? `<span class="chart-tooltip-sub">${parts.join(" · ")}</span>` : "";
+}
+
+function bindPriceChartHover(root) {
+  if (!root) return;
+  root.querySelectorAll("svg.price-chart").forEach((svg) => {
+    const points = priceChartPoints(state.candles);
+    const wrap = svg.closest(".chart-wrap");
+    const hit = svg.querySelector(".hit-area");
+    if (points.length < 2 || !wrap || !hit) return;
+    const tooltip = document.createElement("div");
+    tooltip.className = "chart-tooltip";
+    tooltip.hidden = true;
+    wrap.appendChild(tooltip);
+    const line = svg.querySelector(".hover-line");
+    const dot = svg.querySelector(".hover-dot");
+    const show = (event) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      const svgX = ((event.clientX - rect.left) / rect.width) * PRICE_CHART_PLOT.width;
+      const point = nearestPricePoint(points, svgX);
+      if (!point) return;
+      if (line) { line.setAttribute("x1", point.x); line.setAttribute("x2", point.x); line.setAttribute("opacity", "1"); }
+      if (dot) { dot.setAttribute("cx", point.x); dot.setAttribute("cy", point.y); dot.setAttribute("opacity", "1"); }
+      tooltip.innerHTML = `<strong>${formatDate(point.date)}</strong><span>Close <b>${formatMoney(point.close)}</b></span>${priceHoverSubHtml(point)}`;
+      const px = (point.x / PRICE_CHART_PLOT.width) * rect.width;
+      const py = (point.y / PRICE_CHART_PLOT.height) * rect.height;
+      const flipX = px > rect.width * 0.62;
+      const flipY = py < 64;
+      tooltip.style.left = `${flipX ? px - 12 : px + 12}px`;
+      tooltip.style.top = `${flipY ? py + 12 : py - 12}px`;
+      tooltip.style.transform = flipX ? "translateX(-100%)" : "";
+      tooltip.hidden = false;
+    };
+    const hide = () => {
+      tooltip.hidden = true;
+      if (line) line.setAttribute("opacity", "0");
+      if (dot) dot.setAttribute("opacity", "0");
+    };
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerleave", hide);
+  });
 }
 
 
@@ -110,9 +160,12 @@ async function resolveCompany(ticker) {
   }
   const res = await fetchTickerMap();
   if (!res.ok) throw new Error(`Could not load the SEC ticker list (${res.reason ?? "network error"}). Check your connection and try again.`);
-  const found = res.map?.[ticker];
-  if (!found) throw new Error(`Ticker “${ticker}” was not found in the SEC company-tickers list. Check the symbol and try again.`);
-  return { ticker, ...found };
+  // Absent from the SEC list ≠ bad symbol: ETFs such as SPYM have no
+  // per-ticker CIK/XBRL. lookupTicker returns a price-only company for
+  // them, and loadTicker still tries prices before failing.
+  const company = lookupTicker(res.map, ticker);
+  if (!company) throw new Error(`Enter a ticker first — for example AAPL.`);
+  return company;
 }
 
 async function fetchCompanyMeta(company) {
@@ -147,17 +200,31 @@ function growthValuation() {
   });
 }
 
-function priceErrorMessage(ticker, priceRes) {
+function priceErrorMessage(ticker, priceRes, { priceOnly = false } = {}) {
   // priceRes.detail already carries both failures when the Yahoo fallback ran
   // (e.g. "HTTP 403 — Stooq is blocking… Yahoo fallback: http_error (…)").
   const reason = priceRes?.reason ?? "no data";
-  return `No price history was returned for ${ticker} (${reason}${priceRes?.detail ? `: ${priceRes.detail}` : ""}). SEC fundamentals were also unavailable. Demo mode works offline; try again later.`;
+  const head = `No price history was returned for ${ticker} (${reason}${priceRes?.detail ? `: ${priceRes.detail}` : ""})`;
+  if (priceOnly) {
+    // Price-only symbols (e.g. ETFs) never had SEC fundamentals to lose, so
+    // this is the one place a missing SEC entry can still mean "bad symbol":
+    // both price sources failed to confirm the symbol trades.
+    return `${head}. “${ticker}” is also not in the SEC company-tickers list, so it could not be confirmed as a traded ETF/stock — check the symbol and try again.`;
+  }
+  return `${head}. SEC fundamentals were also unavailable. Demo mode works offline; try again later.`;
 }
 
+// The tab bar and its panels only exist once a ticker is being analysed;
+// with no ticker they would be a row of empty placeholders, so hide them.
+function setAnalysisVisible(visible) {
+  $("tabsNav")?.classList.toggle("hidden", !visible);
+  $("mainPanels")?.classList.toggle("hidden", !visible);
+}
 async function loadTicker(rawTicker) {
   const ticker = String(rawTicker ?? "").trim().toUpperCase();
   if (!ticker) { showBanner("Enter a ticker first — for example AAPL.", ""); return; }
   state.ticker = ticker; state.peersLoadedFor = null;
+  setAnalysisVisible(true);
   showBanner("");
   $("loadBtn").disabled = true; $("loadBtn").textContent = "Loading…";
   const panels = ["fundamentals", "returns", "valuation", "peers"];
@@ -177,7 +244,7 @@ async function loadTicker(rawTicker) {
     state.priceSource = pricesOk ? (priceRes.source ?? (state.demo ? "demo" : "stooq")) : null;
     state.fundamentals = fundRes?.ok ? fundRes : null;
     if (!pricesOk && !state.fundamentals) {
-      throw new Error(priceErrorMessage(ticker, priceRes));
+      throw new Error(priceErrorMessage(ticker, priceRes, { priceOnly: Boolean(company.priceOnly) }));
     }
     state.computed = state.fundamentals ? computeMetrics(state.fundamentals) : null;
     // healthScore scores computed metrics (revenue_growth_yoy, net_margin, …),
@@ -193,6 +260,8 @@ async function loadTicker(rawTicker) {
     $("companyHeader").classList.remove("hidden");
     if (!pricesOk) {
       showBanner(`Fundamentals loaded for ${ticker}, but price history is unavailable (${priceRes?.reason ?? "no data"}${priceRes?.detail ? `: ${priceRes.detail}` : ""}). Returns, momentum and the DCF margin of safety need prices.`, "error");
+    } else if (!company.cik) {
+      showBanner(`Price-only load for ${ticker} (${state.priceSource === "yahoo" ? "Yahoo Finance fallback" : "Stooq"}) — no per-ticker CIK in the SEC company-tickers list (typical for ETFs), so SEC fundamentals and the DCF are unavailable. Returns and technicals work from prices.`, "");
     } else if (state.demo) {
       showBanner(`Demo data loaded for ${ticker} (sample fixtures).`, "success");
     } else if (state.priceSource === "yahoo") {
@@ -205,6 +274,7 @@ async function loadTicker(rawTicker) {
     showBanner(error.message || `Could not load ${ticker}.`, "error");
     $("emptyState").classList.remove("hidden");
     $("companyHeader").classList.add("hidden");
+    setAnalysisVisible(false);
   } finally {
     $("loadBtn").disabled = false; $("loadBtn").textContent = "Load analysis";
   }
@@ -223,7 +293,7 @@ function renderCompanyHeader() {
   const c = state.company;
   $("coTicker").textContent = c.ticker?.toUpperCase() ?? state.ticker;
   $("coName").textContent = c.name ?? state.ticker;
-  $("coMeta").textContent = [c.sicDescription, c.sic ? `SIC ${c.sic}` : null, state.demo ? "Sample demo fixture" : state.priceSource === "yahoo" ? "SEC EDGAR · Yahoo Finance prices (fallback)" : "SEC EDGAR · Stooq"].filter(Boolean).join(" · ");
+  $("coMeta").textContent = [c.sicDescription, c.sic ? `SIC ${c.sic}` : null, state.demo ? "Sample demo fixture" : !c.cik ? `Prices only · ${state.priceSource === "yahoo" ? "Yahoo Finance prices (fallback)" : "Stooq"}` : state.priceSource === "yahoo" ? "SEC EDGAR · Yahoo Finance prices (fallback)" : "SEC EDGAR · Stooq"].filter(Boolean).join(" · ");
   $("coPrice").textContent = change ? formatMoney(change.last) : "—";
   const meta = change && change.changePct !== null
     ? `${change.changePct >= 0 ? "+" : ""}${formatPct(change.changePct)} vs prior close · ${formatDate(change.date)}`
@@ -248,12 +318,32 @@ function renderCompanyHeader() {
 
 
 // ---------- Fundamentals tab ----------
+// Price-only (e.g. ETFs with no CIK) and SEC-backed tickers share this: the
+// technicals come from daily prices, which every loaded ticker has.
+function technicalSnapshotHtml() {
+  const rsi = state.momentum?.rsi, ma50 = state.momentum?.ma50, ma200 = state.momentum?.ma200, range = state.momentum?.range;
+  const vsMa = (ma) => (ma?.available && Number.isFinite(ma.lastClose) ? formatPct(((ma.lastClose - ma.value) / ma.value) * 100) : "Unavailable");
+  return `<div class="card panel-card" style="margin-top:1rem"><h3>Technical snapshot <span>from daily prices</span></h3>
+      <div class="grid kpi">
+        ${kpiCard("RSI (14)", rsi?.available ? formatNumber(rsi.value, 1) : "Unavailable", rsi?.available ? (rsi.value >= 70 ? "Overbought zone (≥ 70)" : rsi.value <= 30 ? "Oversold zone (≤ 30)" : "Neutral zone") : "Needs 15+ closes", !rsi?.available)}
+        ${kpiCard("Price vs MA50", vsMa(ma50), ma50?.available ? `MA50 ${formatMoney(ma50.value)} · ${ma50.above ? "above" : "below"}` : "Needs 50 closes", !ma50?.available)}
+        ${kpiCard("Price vs MA200", vsMa(ma200), ma200?.available ? `MA200 ${formatMoney(ma200.value)} · ${ma200.above ? "above" : "below"}` : "Needs 200 closes", !ma200?.available)}
+        ${kpiCard("52-week range", range?.available ? `${formatMoney(range.high, 0)} / ${formatMoney(range.low, 0)}` : "Unavailable", range?.available ? `Position ${formatPct(range.positionPct)} of range` : "Needs 52 weeks of data", !range?.available)}
+      </div>
+      ${state.momentum?.label ? `<p style="margin-top:1rem"><span class="chip ${state.momentum.label === "strong" || state.momentum.label === "constructive" ? "good" : state.momentum.label === "weak" || state.momentum.label === "oversold" ? "bad" : "warn"}">Momentum: ${escapeHtml(state.momentum.label)}</span> <span class="muted">${escapeHtml((state.momentum.reasons ?? []).join(" · "))}</span></p>` : ""}
+    </div>`;
+}
+
 function renderFundamentals() {
   const panel = $("panel-fundamentals");
   const f = state.fundamentals, m = state.computed;
   if (!f || !m) {
-    panel.innerHTML = `<div class="card panel-card"><h3>Fundamentals</h3><p class="muted">No SEC fundamentals are available for ${escapeHtml(state.ticker)} (for example, an index ETF). Price-based sections still work.</p></div>
+    // Price-only: no CIK, so no SEC XBRL / DCF — but returns and technicals
+    // from prices are the analysis. Say so instead of dropping the tab.
+    panel.innerHTML = `<div class="card panel-card"><h3>Fundamentals</h3><p class="muted">No SEC fundamentals are available for ${escapeHtml(state.ticker)} — it has no per-ticker CIK in the SEC company-tickers list (for example, an index ETF such as SPYM). The DCF needs company filings, so it is unavailable; price-based analysis below still works.</p></div>
+      ${technicalSnapshotHtml()}
       <div class="grid" style="margin-top:1rem"><div class="card panel-card"><h3>Price history <span>${state.candles.length} daily bars</span></h3><div class="chart-wrap">${priceChart(state.candles)}</div></div></div>`;
+    bindPriceChartHover(panel);
     return;
   }
   const M = m.metrics;
@@ -274,8 +364,6 @@ function renderFundamentals() {
   const fmtActual = (c) => Number.isFinite(c.actual) ? (c.name.includes("Debt") ? `${formatNumber(c.actual, 2)}×` : `${formatPct(c.actual)}`) : "—";
   const criteria = state.health ? state.health.criteria.map((c) => `<li><span>${escapeHtml(c.name)} <span class="muted">(${escapeHtml(c.threshold)} · actual ${fmtActual(c)})</span></span><span class="${c.passed ? "pass" : "fail"}">${c.passed ? "✓ Pass" : "✗ Fail"}</span></li>`).join("") : "";
   const gv = growthValuation();
-  const rsi = state.momentum?.rsi, ma50 = state.momentum?.ma50, ma200 = state.momentum?.ma200, range = state.momentum?.range;
-  const vsMa = (ma) => (ma?.available && Number.isFinite(ma.lastClose) ? formatPct(((ma.lastClose - ma.value) / ma.value) * 100) : "Unavailable");
   panel.innerHTML = `
     <div class="grid kpi">${kpis}</div>
     <div class="grid two-wide" style="margin-top:1rem">
@@ -286,15 +374,7 @@ function renderFundamentals() {
         <ul class="criteria">${criteria}</ul>
         ${gv?.available ? `<p style="margin-top:1rem"><span class="chip ${gv.label === "undervalued" ? "good" : gv.label === "overvalued" ? "bad" : "warn"}">${escapeHtml(gv.label.replaceAll("_", " "))}</span> <span class="muted">${escapeHtml(gv.rule)}</span></p>` : `<p class="muted" style="margin-top:1rem">Growth-vs-valuation unavailable: ${escapeHtml(gv?.reason ?? "insufficient history")}.</p>`}</div>
     </div>
-    <div class="card panel-card" style="margin-top:1rem"><h3>Technical snapshot <span>from daily prices</span></h3>
-      <div class="grid kpi">
-        ${kpiCard("RSI (14)", rsi?.available ? formatNumber(rsi.value, 1) : "Unavailable", rsi?.available ? (rsi.value >= 70 ? "Overbought zone (≥ 70)" : rsi.value <= 30 ? "Oversold zone (≤ 30)" : "Neutral zone") : "Needs 15+ closes", !rsi?.available)}
-        ${kpiCard("Price vs MA50", vsMa(ma50), ma50?.available ? `MA50 ${formatMoney(ma50.value)} · ${ma50.above ? "above" : "below"}` : "Needs 50 closes", !ma50?.available)}
-        ${kpiCard("Price vs MA200", vsMa(ma200), ma200?.available ? `MA200 ${formatMoney(ma200.value)} · ${ma200.above ? "above" : "below"}` : "Needs 200 closes", !ma200?.available)}
-        ${kpiCard("52-week range", range?.available ? `${formatMoney(range.high, 0)} / ${formatMoney(range.low, 0)}` : "Unavailable", range?.available ? `Position ${formatPct(range.positionPct)} of range` : "Needs 52 weeks of data", !range?.available)}
-      </div>
-      ${state.momentum?.label ? `<p style="margin-top:1rem"><span class="chip ${state.momentum.label === "strong" || state.momentum.label === "constructive" ? "good" : state.momentum.label === "weak" || state.momentum.label === "oversold" ? "bad" : "warn"}">Momentum: ${escapeHtml(state.momentum.label)}</span> <span class="muted">${escapeHtml((state.momentum.reasons ?? []).join(" · "))}</span></p>` : ""}
-    </div>`;
+    ${technicalSnapshotHtml()}`;
 }
 
 
@@ -352,6 +432,7 @@ function renderReturns() {
         <h3 style="margin-top:1.2rem">Biggest daily moves</h3>
         <table><thead><tr><th>Date</th><th>Change</th></tr></thead><tbody>${movesHtml}</tbody></table></div>
     </div>`;
+  bindPriceChartHover(panel);
 }
 
 
@@ -362,7 +443,11 @@ function field(id, label, value, hint, step = "0.1") {
 function prefillValuation() {
   const panel = $("panel-valuation");
   if (!state.computed) {
-    panel.innerHTML = `<div class="card panel-card"><h3>DCF valuation</h3><p class="muted">DCF needs SEC fundamentals (latest free cash flow, shares and net debt). This ticker has no fundamentals — try AAPL in live mode, or enable Demo mode for the sample AAPL data.</p></div>`;
+    // Price-only tickers (ETFs with no CIK) have no SEC filings to seed a
+    // DCF from at all; other tickers may just be missing fundamentals.
+    panel.innerHTML = state.company?.priceOnly
+      ? `<div class="card panel-card"><h3>DCF valuation</h3><p class="muted">A DCF discounts a company's free cash flow — an ETF such as ${escapeHtml(state.ticker)} has no company filings, revenue or shares, so there is nothing to seed it from. Returns and technicals (price-based) still work. For a DCF, load a stock such as AAPL.</p></div>`
+      : `<div class="card panel-card"><h3>DCF valuation</h3><p class="muted">DCF needs SEC fundamentals (latest free cash flow, shares and net debt). This ticker has no fundamentals — try AAPL in live mode, or enable Demo mode for the sample AAPL data.</p></div>`;
     return;
   }
   const M = state.computed.metrics;
@@ -471,13 +556,13 @@ function rowFromComputed(ticker, name, computed, price) {
   };
 }
 async function fetchCompanyRow(ticker) {
+  // Peers may be price-only ETFs (no CIK) — lookupTicker keeps them as
+  // price-only rows instead of treating a missing SEC entry as a failure.
   let cik = null, name = ticker;
-  if (state.demo) {
-    const mapRes = await loadDemoTickerMap();
-    if (mapRes.ok) { cik = mapRes.map?.[ticker]?.cik ?? null; name = mapRes.map?.[ticker]?.name ?? ticker; }
-  } else {
-    const mapRes = await fetchTickerMap();
-    if (mapRes.ok) { cik = mapRes.map?.[ticker]?.cik ?? null; name = mapRes.map?.[ticker]?.name ?? ticker; }
+  const mapRes = state.demo ? await loadDemoTickerMap() : await fetchTickerMap();
+  if (mapRes.ok) {
+    const resolved = lookupTicker(mapRes.map, ticker);
+    cik = resolved?.cik ?? null; name = resolved?.name ?? ticker;
   }
   const [priceRes, fundRes] = await Promise.all([
     state.demo ? loadDemoPrices(ticker) : fetchPrices(ticker),
@@ -485,7 +570,9 @@ async function fetchCompanyRow(ticker) {
   ]);
   const price = priceRes?.ok && priceRes.candles?.length ? [...priceRes.candles].sort((a, b) => (a.date < b.date ? -1 : 1)).at(-1).close : null;
   const computed = fundRes?.ok ? computeMetrics(fundRes) : null;
-  return { row: rowFromComputed(ticker, name, computed, price), failed: !priceRes?.ok || !fundRes?.ok };
+  // A price-only peer (no CIK, e.g. QQQ in SPY's set) has no fundRes by
+  // design — that alone is not a failure if its prices loaded.
+  return { row: rowFromComputed(ticker, name, computed, price), failed: !priceRes?.ok || Boolean(cik && !fundRes?.ok) };
 }
 async function renderPeers() {
   const panel = $("panel-peers");
@@ -525,18 +612,38 @@ async function renderPeers() {
 
 
 // ---------- Portfolio tab ----------
+let portfolioRenderToken = 0;
 async function refreshPortfolio() {
   const panel = $("panel-portfolio");
-  const settings = await getSettings();
-  const benchmark = settings.benchmark || "SPY";
-  let priceMap = {};
-  const targets = [...new Set([...state.holdings.map((h) => h.ticker.toUpperCase()), benchmark])];
-  const results = await Promise.allSettled(targets.map(async (t) => {
-    const res = state.demo ? await loadDemoPrices(t) : await fetchPrices(t);
-    const price = res?.ok && res.candles?.length ? [...res.candles].sort((a, b) => (a.date < b.date ? -1 : 1)).at(-1).close : null;
-    return [t, price];
-  }));
-  for (const r of results) if (r.status === "fulfilled") priceMap[r.value[0]] = r.value[1];
+  const token = ++portfolioRenderToken;
+  try {
+    const settings = await getSettings();
+    const benchmark = settings.benchmark || "SPY";
+    const targets = [...new Set([...state.holdings.map((h) => h.ticker.toUpperCase()), benchmark])];
+    const priceMap = {};
+    // Paint the shell (holdings + form) at once, then repaint as each price
+    // lands — a cold load used to leave this tab blank until the slowest
+    // Stooq/Yahoo fallback finished.
+    paintPortfolioPanel(priceMap, benchmark, false);
+    await mapBatched(targets, async (t) => {
+      const res = state.demo ? await loadDemoPrices(t) : await fetchPrices(t);
+      const price = res?.ok && res.candles?.length ? [...res.candles].sort((a, b) => (a.date < b.date ? -1 : 1)).at(-1).close : null;
+      return [t, price];
+    }, {
+      concurrency: QUOTE_BATCH_SIZE,
+      onSettled: (settled) => {
+        if (token !== portfolioRenderToken || settled.status !== "fulfilled") return;
+        priceMap[settled.value[0]] = settled.value[1];
+        paintPortfolioPanel(priceMap, benchmark, false);
+      },
+    });
+    if (token === portfolioRenderToken) paintPortfolioPanel(priceMap, benchmark, true);
+  } catch (error) {
+    if (token === portfolioRenderToken) panel.innerHTML = `<div class="card panel-card"><p class="warning">⚠ ${escapeHtml(error.message)}</p></div>`;
+  }
+}
+function paintPortfolioPanel(priceMap, benchmark, complete) {
+  const panel = $("panel-portfolio");
   const totals = portfolioTotals(state.holdings, priceMap);
   const benchPrice = priceMap[benchmark];
   const rows = totals.rows.map((r) => `<tr><td><b>${escapeHtml(r.ticker)}</b></td><td>${formatNumber(r.shares, 2)}</td><td>${formatMoney(r.costBasis)}</td>
@@ -547,12 +654,12 @@ async function refreshPortfolio() {
     <div class="card panel-card">
       <h3>My portfolio <span>Stored only in this browser (chrome.storage.local)</span></h3>
       <div class="grid kpi">
-        ${kpiCard("Market value", totals.available ? formatMoney(totals.marketValue) : "Unavailable", totals.pricedCount ? `${totals.pricedCount} of ${state.holdings.length} holdings priced` : "Add a holding below", !totals.available)}
+        ${kpiCard("Market value", !complete && state.holdings.length ? "…" : totals.available ? formatMoney(totals.marketValue) : "Unavailable", totals.pricedCount ? `${totals.pricedCount} of ${state.holdings.length} holdings priced` : (!complete && state.holdings.length ? "Loading prices…" : "Add a holding below"), !totals.available)}
         ${kpiCard("Cost basis", totals.available ? formatMoney(totals.costValue) : "Unavailable", "Total invested", !totals.available)}
         ${kpiCard("Total gain", totals.available ? formatPct(totals.gainPct, 1, { signed: true }) : "Unavailable", totals.available ? formatMoney(totals.gain, 0) : "Needs priced holdings", !totals.available)}
         ${kpiCard("Benchmark", `${benchmark} ${benchPrice ? formatMoney(benchPrice) : "—"}`, "Latest close (Settings)")}
       </div>
-      ${totals.missing.length ? `<p class="warning" style="margin-top:1rem">No price available for: <b>${totals.missing.join(", ")}</b>. Those holdings are excluded from totals until prices load.</p>` : ""}
+      ${complete && totals.missing.length ? `<p class="warning" style="margin-top:1rem">No price available for: <b>${totals.missing.join(", ")}</b>. Those holdings are excluded from totals until prices load.</p>` : ""}
       ${state.holdings.length ? `<table style="margin-top:1rem"><thead><tr><th>Ticker</th><th>Shares</th><th>Cost / share</th><th>Latest price</th><th>Market value</th><th>Gain</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : `<p class="muted" style="margin-top:1rem">No holdings yet. Add your first position below.</p>`}
       <h3 style="margin-top:1.4rem">Add / update a holding</h3>
       <form id="holdingForm" class="form-grid">
@@ -562,7 +669,30 @@ async function refreshPortfolio() {
         <div class="field"><label aria-hidden="true">&nbsp;</label><button class="btn primary" type="submit">Save holding</button></div>
       </form>
       <p class="muted" style="margin-top:.8rem">Saving an existing ticker updates its shares and cost basis. Holdings never leave this device.</p>
+      <div class="import-row">
+        <button class="btn small" id="portfolioRefreshBtn" type="button">↻ Refresh prices</button>
+        <button class="btn small" id="portfolioImportBtn" type="button">📥 Import CSV</button>
+        <button class="btn small" id="portfolioTemplateBtn" type="button">CSV template</button>
+        <input type="file" id="portfolioImportFile" accept=".csv,text/csv" hidden>
+        <p class="muted" style="margin:0">Columns <code>ticker,shares,cost_basis</code> — e.g. <code>AAPL,10,150.00</code>. Existing tickers are updated; bad rows are skipped and reported.</p>
+      </div>
     </div>`;
+  $("portfolioRefreshBtn").addEventListener("click", () => refreshPortfolio());
+  $("portfolioImportBtn").addEventListener("click", () => $("portfolioImportFile").click());
+  $("portfolioTemplateBtn").addEventListener("click", () => downloadCsv("portfolio-template.csv", PORTFOLIO_CSV_TEMPLATE));
+  $("portfolioImportFile").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const result = importPortfolioCsv(state.holdings, await file.text());
+    if (!result.ok) { showBanner(`Import failed: ${result.error}`, "error"); return; }
+    state.holdings = result.holdings;
+    await savePortfolio(state.holdings);
+    const parts = [`Imported ${result.added} added, ${result.updated} updated`];
+    if (result.skipped.length) parts.push(`${result.skipped.length} skipped (${result.skipped.slice(0, 3).map((s) => `row ${s.row}: ${s.reason}`).join("; ")}${result.skipped.length > 3 ? "; …" : ""})`);
+    showBanner(parts.join(" · ") + ".", "success");
+    refreshPortfolio();
+  });
   $("holdingForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = { ticker: $("hTicker").value.trim().toUpperCase(), shares: Number($("hShares").value), costBasis: Number($("hCost").value) };
@@ -571,25 +701,188 @@ async function refreshPortfolio() {
     if (!result.ok) { showBanner(result.error, "error"); return; }
     state.holdings = result.holdings;
     await savePortfolio(state.holdings);
-    updatePortfolioCount();
     showBanner(existing ? `${input.ticker} updated.` : `${input.ticker} added to your portfolio.`, "success");
     refreshPortfolio();
   });
   panel.querySelectorAll("[data-remove]").forEach((btn) => btn.addEventListener("click", async () => {
     const result = removeHolding(state.holdings, btn.dataset.remove);
-    if (result.ok) { state.holdings = result.holdings; await savePortfolio(state.holdings); updatePortfolioCount(); refreshPortfolio(); toast(`${btn.dataset.remove} removed`); }
+    if (result.ok) { state.holdings = result.holdings; await savePortfolio(state.holdings); refreshPortfolio(); toast(`${btn.dataset.remove} removed`); }
   }));
   panel.querySelectorAll("[data-edit]").forEach((btn) => btn.addEventListener("click", () => {
     const h = state.holdings.find((x) => x.ticker === btn.dataset.edit);
     if (h) { $("hTicker").value = h.ticker; $("hShares").value = h.shares; $("hCost").value = h.costBasis; $("hTicker").focus(); }
   }));
 }
-function updatePortfolioCount() {
-  const el = $("portfolioCount");
-  el.textContent = state.holdings.length;
-  el.classList.toggle("hidden", state.holdings.length === 0);
-}
 
+// ---------- Watchlist sidebar ----------
+// Yahoo-style rows: ticker + company name, a 7-trading-day sparkline, the
+// latest daily close and today's move in dollars and percent (latest close
+// vs previous close — the sources ship daily bars, not intraday quotes).
+function downloadCsv(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function signedMoney(value) {
+  return Number.isFinite(value) ? `${value > 0 ? "+" : ""}${formatMoney(value)}` : "—";
+}
+const UNAVAILABLE_QUOTE = { available: false, last: null, change: null, changePct: null, sparkCloses: [] };
+function watchlistRowHtml({ ticker, name, quote }, index, { loading = false } = {}) {
+  const changeHtml = loading
+    ? `<span class="muted">Loading…</span>`
+    : quote.available && quote.change !== null && quote.changePct !== null
+      ? `<span class="${quote.change >= 0 ? "up" : "down"}">${signedMoney(quote.change)} (${formatPct(quote.changePct, 2, { signed: true })})</span>`
+      : `<span class="muted">—</span>`;
+  return `<div class="wl-row" data-wl-row-index="${index}">
+    <div><button class="wl-ticker" data-wl-ticker="${escapeHtml(ticker)}">${escapeHtml(ticker)}</button><span class="wl-name">${escapeHtml(name)}</span></div>
+    <span class="wl-spark">${loading || !quote.available ? `<span class="spark-na">—</span>` : sparklineSvg(quote.sparkCloses)}</span>
+    <div><div class="wl-price">${loading ? "…" : quote.available ? formatMoney(quote.last) : "—"}</div><div class="wl-change">${changeHtml}</div></div>
+    <button class="wl-remove" data-wl-remove="${escapeHtml(ticker)}" title="Remove ${escapeHtml(ticker)}" aria-label="Remove ${escapeHtml(ticker)}">🗑</button>
+  </div>`;
+}
+async function renderWatchlist({ refresh = false } = {}) {
+  const listEl = $("watchlistList");
+  if (!listEl) return;
+  const token = ++watchlistRenderToken;
+  state.watchlist = normalizeWatchlist(state.watchlist);
+  $("watchlistCountLabel").textContent = `${state.watchlist.length} Total`;
+  $("watchlistToggleBtn").textContent = watchlistCollapsed ? "Show more ▴" : "Show less ▾";
+  $("watchlistToggleBtn").setAttribute("aria-expanded", String(!watchlistCollapsed));
+  listEl.classList.toggle("hidden", watchlistCollapsed);
+  if (watchlistCollapsed || state.watchlist.length === 0) {
+    if (!watchlistCollapsed) {
+      listEl.innerHTML = `<p class="wl-empty">No tickers yet. Add one above, or import a CSV with a <code>ticker</code> column (the Template button downloads a starter file).</p>`;
+    }
+    return;
+  }
+  // Paint every row immediately — tickers only — so the sidebar is usable
+  // while quotes (and the ~10 MB SEC ticker map, uncached on first load)
+  // are still downloading. Names and quotes fill in as they arrive.
+  const tickers = [...state.watchlist];
+  let tickerNames = {};
+  const nameFor = (t) => tickerNames[t] ?? t;
+  listEl.innerHTML = tickers
+    .map((t, i) => watchlistRowHtml({ ticker: t, name: t, quote: UNAVAILABLE_QUOTE }, i, { loading: true }))
+    .join("");
+  (state.demo ? loadDemoTickerMap() : fetchTickerMap()).then((mapRes) => {
+    if (token !== watchlistRenderToken || !mapRes?.ok) return;
+    for (const t of tickers) {
+      const name = lookupTicker(mapRes.map, t)?.name;
+      if (name) tickerNames[t] = name;
+    }
+    listEl.querySelectorAll("[data-wl-row-index]").forEach((row) => {
+      const t = row.querySelector("[data-wl-ticker]")?.dataset.wlTicker;
+      const nameEl = row.querySelector(".wl-name");
+      if (t && nameEl && tickerNames[t]) nameEl.textContent = tickerNames[t];
+    });
+  }).catch(() => {});
+  await mapBatched(tickers, async (t) => {
+    const res = state.demo ? await loadDemoPrices(t) : await fetchPrices(t, { useCache: !refresh });
+    return { ticker: t, name: nameFor(t), quote: res?.ok && Array.isArray(res.candles) ? watchlistQuote(res.candles) : UNAVAILABLE_QUOTE };
+  }, {
+    concurrency: QUOTE_BATCH_SIZE,
+    onSettled: (settled, index) => {
+      if (token !== watchlistRenderToken) return;
+      const entry = settled.status === "fulfilled"
+        ? settled.value
+        : { ticker: tickers[index], name: nameFor(tickers[index]), quote: UNAVAILABLE_QUOTE };
+      const rowEl = listEl.querySelector(`[data-wl-row-index="${index}"]`);
+      if (rowEl) rowEl.outerHTML = watchlistRowHtml(entry, index);
+    },
+  });
+}
+// ---------- Market movers (right rail, below the watchlist) ----------
+// Re-ranked progressively as each ticker's prices land; clicking a row
+// loads that ticker, same as the watchlist.
+function moverChangeRowHtml(entry) {
+  const sign = entry.changePct >= 0 ? "+" : "";
+  return `<li class="mover-row"><button class="mover-ticker" data-mover-ticker="${escapeHtml(entry.ticker)}">${escapeHtml(entry.ticker)}</button><span class="mover-price">${formatMoney(entry.price)}</span><span class="mover-change ${entry.changePct >= 0 ? "up" : "down"}">${sign}${formatPct(entry.changePct)}</span></li>`;
+}
+function moverVolumeRowHtml(entry) {
+  return `<li class="mover-row"><button class="mover-ticker" data-mover-ticker="${escapeHtml(entry.ticker)}">${escapeHtml(entry.ticker)}</button><span class="mover-price">${formatMoney(entry.price)}</span><span class="mover-change">${formatCompact(entry.volume)}</span></li>`;
+}
+function moverListHtml(entries, kind, complete) {
+  if (!entries?.length) return `<li class="muted mover-empty">${complete ? "No data yet" : "Loading…"}</li>`;
+  return entries.map((e) => (kind === "volume" ? moverVolumeRowHtml(e) : moverChangeRowHtml(e))).join("");
+}
+function paintMovers(rankings, complete = false) {
+  const g = $("moversGainers"), l = $("moversLosers"), a = $("moversActive");
+  if (!g || !l || !a) return;
+  g.innerHTML = moverListHtml(rankings?.gainers, "change", complete);
+  l.innerHTML = moverListHtml(rankings?.losers, "change", complete);
+  a.innerHTML = moverListHtml(rankings?.mostActive, "volume", complete);
+}
+async function renderMovers({ refresh = false } = {}) {
+  if (!$("moversGainers")) return;
+  const token = ++moversRenderToken;
+  paintMovers({ gainers: [], losers: [], mostActive: [] }, false);
+  try {
+    const rankings = await fetchMovers({
+      useCache: !refresh,
+      concurrency: QUOTE_BATCH_SIZE,
+      fetchFn: (symbol, opts) => (state.demo ? loadDemoPrices(symbol) : fetchPrices(symbol, opts)),
+      onSettled: (partial) => { if (token === moversRenderToken) paintMovers(partial, false); },
+    });
+    if (token === moversRenderToken) paintMovers(rankings, true);
+  } catch {
+    if (token === moversRenderToken) paintMovers({ gainers: [], losers: [], mostActive: [] }, true);
+  }
+}
+function bindWatchlistControls() {
+  // Delegated: rows are replaced in place as quotes land, so binding to
+  // individual rows would be lost on every update.
+  $("watchlistList").addEventListener("click", async (event) => {
+    const tickerBtn = event.target.closest?.("[data-wl-ticker]");
+    if (tickerBtn) { loadTicker(tickerBtn.dataset.wlTicker); return; }
+    const removeBtn = event.target.closest?.("[data-wl-remove]");
+    if (!removeBtn) return;
+    const result = removeWatchlistItem(state.watchlist, removeBtn.dataset.wlRemove);
+    if (!result.ok) return;
+    state.watchlist = result.list;
+    await saveWatchlist(state.watchlist);
+    renderWatchlist();
+    toast(`${removeBtn.dataset.wlRemove} removed from watchlist`);
+  });
+  $("watchlistAddForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const result = addWatchlistItem(state.watchlist, $("watchlistAddInput").value);
+    if (!result.ok) { showBanner(result.error, "error"); return; }
+    state.watchlist = result.list;
+    await saveWatchlist(state.watchlist);
+    $("watchlistAddInput").value = "";
+    renderWatchlist();
+  });
+  $("watchlistImportBtn").addEventListener("click", () => $("watchlistImportFile").click());
+  $("watchlistTemplateBtn").addEventListener("click", () => downloadCsv("watchlist-template.csv", WATCHLIST_CSV_TEMPLATE));
+  $("watchlistRefreshBtn").addEventListener("click", () => renderWatchlist({ refresh: true }));
+  $("moversRefreshBtn").addEventListener("click", () => renderMovers({ refresh: true }));
+  // Mover rows are repainted wholesale on every settle, so delegate.
+  document.querySelectorAll(".movers-list").forEach((list) => list.addEventListener("click", (event) => {
+    const btn = event.target.closest?.("[data-mover-ticker]");
+    if (!btn) return;
+    $("tickerInput").value = btn.dataset.moverTicker;
+    loadTicker(btn.dataset.moverTicker);
+  }));
+  $("watchlistToggleBtn").addEventListener("click", () => {
+    watchlistCollapsed = !watchlistCollapsed;
+    renderWatchlist();
+  });
+  $("watchlistImportFile").addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    const result = mergeWatchlistCsv(state.watchlist, await file.text());
+    if (!result.ok) { showBanner(`Import failed: ${result.error}`, "error"); return; }
+    state.watchlist = result.list;
+    await saveWatchlist(state.watchlist);
+    const parts = [`Imported ${result.added} new ticker${result.added === 1 ? "" : "s"}`];
+    if (result.duplicates.length) parts.push(`${result.duplicates.length} already in watchlist`);
+    if (result.skipped.length) parts.push(`${result.skipped.length} skipped (${result.skipped.slice(0, 3).map((s) => `row ${s.row}: ${s.reason}`).join("; ")}${result.skipped.length > 3 ? "; …" : ""})`);
+    showBanner(parts.join(" · ") + ".", "success");
+    renderWatchlist();
+  });
+}
 
 // ---------- App wiring ----------
 function setTab(name) {
@@ -598,18 +891,22 @@ function setTab(name) {
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
-  for (const p of ["fundamentals", "returns", "valuation", "peers", "portfolio"]) {
+  // Portfolio is not a tab: it lives below the layout and is always visible.
+  for (const p of ["fundamentals", "returns", "valuation", "peers"]) {
     $(`panel-${p}`).classList.toggle("hidden", p !== name);
   }
   if (name === "peers" && state.ticker) renderPeers();
-  if (name === "portfolio") refreshPortfolio();
   if (name === "valuation" && state.ticker && !$("dcfOutput")) prefillValuation();
 }
 async function init() {
+  setAnalysisVisible(false);
   state.holdings = await loadPortfolio();
-  updatePortfolioCount();
+  state.watchlist = await loadWatchlist();
   const settings = await getSettings();
   state.demo = Boolean(settings.demoMode);
+  bindWatchlistControls();
+  renderWatchlist();
+  renderMovers();
   $("demoBadge").classList.toggle("hidden", !state.demo);
   $("sourceBadge").classList.toggle("hidden", state.demo);
   $("tickerForm").addEventListener("submit", (event) => {

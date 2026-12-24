@@ -58,3 +58,12 @@ test("verifyWithStooq returns false on failure or missing nonce", async () => {
   assert.equal(await verifyWithStooq({ c: "x" }, 1, async () => ({ ok: false, status: 403 })), false);
   assert.equal(await verifyWithStooq({ c: "x" }, 1, async () => { throw new Error("down"); }), false);
 });
+
+test("solveChallenge gives up instead of mining forever", async () => {
+  let attempts = 0;
+  const nonce = await solveChallenge({ c: "tok", difficulty: 1 }, async () => { attempts += 1; return "fdef"; });
+  assert.equal(nonce, null);
+  // 8x the expected 16^1 = 16 hashes, then stop — never an unbounded loop.
+  assert.equal(attempts, 128);
+});
+

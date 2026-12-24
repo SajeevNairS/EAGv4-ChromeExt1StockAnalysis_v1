@@ -21,9 +21,15 @@ export async function solveChallenge(challenge, hashFn = subtleHashHex) {
   const { c, difficulty } = challenge ?? {};
   if (!c || !Number.isInteger(difficulty) || difficulty < 1) return null;
   const prefix = "0".repeat(difficulty);
-  for (let n = 0; ; n += 1) {
+  // Expected work is 16^difficulty hashes; allow 8x headroom but never mine
+  // forever — an absurd difficulty would otherwise freeze the main thread
+  // (each hash is an awaited crypto.subtle call) and stall the whole page.
+  // Giving up falls through to the Yahoo fallback, which is the right outcome.
+  const maxAttempts = 2 ** (4 * difficulty + 3);
+  for (let n = 0; n < maxAttempts; n += 1) {
     if ((await hashFn(c + n)).startsWith(prefix)) return n;
   }
+  return null;
 }
 
 export async function verifyWithStooq(challenge, nonce, fetchFn) {

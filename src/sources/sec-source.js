@@ -2,6 +2,22 @@
 // Only network caller for SEC data. Fetch + storage are injectable for tests.
 import { getCached, setCached, CACHE_TTL } from "./cache.js";
 
+// Resolve a user-entered symbol against a ticker map (fetchTickerMap's `map`).
+// company_tickers.json only lists SEC registrants (ticker -> CIK). Most ETFs
+// (SPYM, QQQ, VOO, VTI, ...) are series of a trust with no per-ticker CIK and
+// no 10-K/XBRL, so they are absent by design — not because the symbol is bad.
+// Return a price-only company (cik: null) for those instead of throwing, so
+// the caller can still load prices (Stooq/Yahoo) and the price-based tabs.
+// A genuinely invalid symbol is only rejected later, when both price sources
+// come back empty. Returns null only for an empty/blank symbol.
+export function lookupTicker(map, ticker) {
+  const key = String(ticker ?? "").trim().toUpperCase();
+  if (!key) return null;
+  const found = map?.[key];
+  if (found) return { ticker: key, ...found, priceOnly: false };
+  return { ticker: key, cik: null, name: key, priceOnly: true };
+}
+
 export const SEC_USER_AGENT = "EquityLens/0.1 (educational project)";
 export function padCik(cik) {
   return String(cik ?? "").replace(/\D/g, "").padStart(10, "0");

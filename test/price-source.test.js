@@ -222,3 +222,24 @@ test("Yahoo chart_error keeps the Stooq reason but names the fallback failure", 
   assert.equal(r.reason, "stooq_blocked");
   assert.match(r.detail, /Yahoo fallback: chart_error/);
 });
+
+test("concurrent challenge responses share one verification", async () => {
+  let verifyCalls = 0;
+  let csvCalls = 0;
+  const fetchFn = async (url) => {
+    if (url.endsWith("/__verify")) { verifyCalls += 1; return textResponse("ok"); }
+    csvCalls += 1;
+    // First request for each of the three concurrent tickers is challenged;
+    // once verified, the refetches return CSV.
+    return textResponse(csvCalls <= 3 ? CHALLENGE_HTML : CSV, csvCalls <= 3 ? 403 : 200);
+  };
+  const storage = fakeStorage();
+  const results = await Promise.all([
+    fetchPrices("NVDA", { fetchFn, storage, sleep: noSleep }),
+    fetchPrices("AAPL", { fetchFn, storage, sleep: noSleep }),
+    fetchPrices("MSFT", { fetchFn, storage, sleep: noSleep }),
+  ]);
+  assert.ok(results.every((r) => r.ok && r.candles.length === 2));
+  assert.equal(verifyCalls, 1, "the 7-day cookie is earned once, not per ticker");
+});
+
