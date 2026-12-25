@@ -48,12 +48,22 @@ async function elKeys(storage) {
   } catch { return []; }
 }
 
+// enforceCap does a full storage scan — every el: entry, including 10y
+// candle arrays — so running it on every quote write turned a cold
+// watchlist/portfolio load into dozens of full scans. The cap is a safety
+// valve, not a correctness rule: check at most every 25 writes.
+let writesSinceCapCheck = 0;
+
 export async function setCached(key, value, ttlMs, deps = {}) {
   const storage = storageFor(deps);
   const entry = { value, expiresAt: Date.now() + (Number.isFinite(ttlMs) ? ttlMs : CACHE_TTL.prices), storedAt: Date.now() };
   try {
     await storage.set({ [key]: entry });
-    await enforceCap(storage);
+    writesSinceCapCheck += 1;
+    if (writesSinceCapCheck >= 25) {
+      writesSinceCapCheck = 0;
+      await enforceCap(storage);
+    }
   } catch (err) {
     const message = String(err?.message ?? err ?? "");
     if (/quota/i.test(message)) {

@@ -141,20 +141,56 @@ async function fetchStooqPrices(symbol, { doFetch, sleep, cacheKey, useCache, ca
     return { ok: false, reason: "challenge_failed", detail: "Stooq's browser-verification challenge could not be completed." };
 }
 
-export async function fetchPrices(symbol, options = {}) {
-  const { useCache = true, fetchFn, storage, sleep = defaultSleep } = options;
-  const cacheKey = `el:px:${String(symbol ?? "").toUpperCase()}`;
-  const yahooCacheKey = `el:yx:${String(symbol ?? "").toUpperCase()}`;
-  if (!String(symbol ?? "").trim()) return { ok: false, reason: "invalid_symbol" };
-  const cacheDeps = storage ? { storage } : {};
-  if (useCache) {
-    const cached = await getCached(cacheKey, cacheDeps);
-    // Legacy entries were written by the Stooq-only version of this module.
-    if (Array.isArray(cached) && cached.length > 0) return { ok: true, candles: cached, from_cache: true, source: "stooq" };
-  }
-  const doFetch = fetchFn ?? globalThis.fetch;
-  if (typeof doFetch !== "function") return { ok: false, reason: "network_error", detail: "fetch is unavailable" };
+// --- Shared price-request gate ---------------------------------------------
+// On startup the watchlist, portfolio and movers each used to fire their own
+// batch of fetches at once — up to 15 concurrent price loads. Stooq answers
+// bursts with its proof-of-work challenge and Yahoo with 429s, so one slow
+// load turned into retries (and a full 10y download) per ticker. One gate
+// for every fetchPrices network load caps concurrency at 3 and paces starts
+// at least 200ms apart, so all panels share a single budget instead of
+// racing each other. Cache hits never touch the gate.
+export const PRICE_FETCH_CONCURRENCY = 3;
+export const PRICE_FETCH_MIN_INTERVAL_MS = 200;
 
+const priceGate = { active: 0, lastStart: 0, waiters: [] };
+
+function acquirePriceSlot() {
+  return new Promise((resolve) => {
+    const tryAcquire = () => {
+      if (priceGate.active >= PRICE_FETCH_CONCURRENCY) {
+        priceGate.waiters.push(tryAcquire);
+        return;
+      }
+      const waitMs = PRICE_FETCH_MIN_INTERVAL_MS - (Date.now() - priceGate.lastStart);
+      if (waitMs > 0) {
+        setTimeout(tryAcquire, waitMs);
+        return;
+      }
+      priceGate.active += 1;
+      priceGate.lastStart = Date.now();
+      resolve();
+    };
+    tryAcquire();
+  });
+}
+
+function releasePriceSlot() {
+  priceGate.active = Math.max(0, priceGate.active - 1);
+  priceGate.waiters.shift()?.();
+}
+
+async function withPriceSlot(fn) {
+  await acquirePriceSlot();
+  try {
+    return await fn();
+  } finally {
+    releasePriceSlot();
+  }
+}
+
+// The uncached network chain: Stooq (with challenge handling), then the
+// Yahoo fallback. Always called through withPriceSlot.
+async function fetchUncachedPrices(symbol, { doFetch, sleep, cacheKey, yahooCacheKey, useCache, cacheDeps }) {
   let stooqResult;
   try {
     stooqResult = await fetchStooqPrices(symbol, { doFetch, sleep, cacheKey, useCache, cacheDeps });
@@ -181,4 +217,35 @@ export async function fetchPrices(symbol, options = {}) {
   const detail = [stooqResult.detail, `Yahoo fallback: ${yahooResult.reason}${yahooResult.detail ? ` (${yahooResult.detail})` : ""}`]
     .filter(Boolean).join(" ") || `Prices unavailable from Stooq (${stooqResult.reason}) and Yahoo Finance (${yahooResult.reason}).`;
   return { ok: false, reason: stooqResult.reason, detail };
+}
+
+// In-flight loads keyed by symbol + cache mode, so a ticker requested by
+// two panels at once (e.g. a holding that is also in the movers universe)
+// downloads its 10y history once. Only identical fetch/storage callers
+// share; sequential calls re-check the cache as before.
+const inFlightPriceLoads = new Map();
+
+export async function fetchPrices(symbol, options = {}) {
+  const { useCache = true, fetchFn, storage, sleep = defaultSleep } = options;
+  const cacheKey = `el:px:${String(symbol ?? "").toUpperCase()}`;
+  const yahooCacheKey = `el:yx:${String(symbol ?? "").toUpperCase()}`;
+  if (!String(symbol ?? "").trim()) return { ok: false, reason: "invalid_symbol" };
+  const cacheDeps = storage ? { storage } : {};
+  if (useCache) {
+    const cached = await getCached(cacheKey, cacheDeps);
+    // Legacy entries were written by the Stooq-only version of this module.
+    if (Array.isArray(cached) && cached.length > 0) return { ok: true, candles: cached, from_cache: true, source: "stooq" };
+  }
+  const doFetch = fetchFn ?? globalThis.fetch;
+  if (typeof doFetch !== "function") return { ok: false, reason: "network_error", detail: "fetch is unavailable" };
+
+  const key = `${String(symbol).trim().toUpperCase()}|${useCache ? "cached" : "fresh"}`;
+  const existing = inFlightPriceLoads.get(key);
+  if (existing && existing.doFetch === doFetch && existing.storage === storage) return existing.promise;
+  const promise = withPriceSlot(() => fetchUncachedPrices(symbol, { doFetch, sleep, cacheKey, yahooCacheKey, useCache, cacheDeps }));
+  const entry = { doFetch, storage, promise };
+  inFlightPriceLoads.set(key, entry);
+  const forget = () => { if (inFlightPriceLoads.get(key) === entry) inFlightPriceLoads.delete(key); };
+  promise.then(forget, forget);
+  return promise;
 }

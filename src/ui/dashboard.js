@@ -20,10 +20,11 @@ import { loadWatchlist, saveWatchlist } from "../sources/watchlist-store.js";
 import { fetchMovers } from "../sources/movers-source.js";
 import { mapBatched } from "../lib/batch.js";
 
-// Price quotes load in batches of this many concurrent calls: enough to
-// keep the network busy, few enough not to trip Stooq/Yahoo throttling
-// (see src/lib/batch.js).
-const QUOTE_BATCH_SIZE = 5;
+// Price quotes load in batches of this many concurrent calls, matched to
+// the shared price gate in price-source.js (max 3 network loads at once,
+// paced 200ms apart) so watchlist, portfolio and movers share one budget
+// instead of racing each other (see src/lib/batch.js).
+const QUOTE_BATCH_SIZE = 3;
 
 const $ = (id) => document.getElementById(id);
 const state = { ticker: null, candles: [], priceSource: null, fundamentals: null, computed: null, health: null, momentum: null, company: {}, demo: false, peersLoadedFor: null, holdings: [], watchlist: [] };

@@ -223,15 +223,49 @@ test("Yahoo chart_error keeps the Stooq reason but names the fallback failure", 
   assert.match(r.detail, /Yahoo fallback: chart_error/);
 });
 
+test("concurrent loads of the same symbol share one network fetch", async () => {
+  let calls = 0;
+  const fetchFn = async () => { calls += 1; return textResponse(CSV); };
+  const storage = fakeStorage();
+  const results = await Promise.all([
+    fetchPrices("NVDA", { fetchFn, storage, sleep: noSleep }),
+    fetchPrices("NVDA", { fetchFn, storage, sleep: noSleep }),
+  ]);
+  assert.ok(results.every((r) => r.ok && r.candles.length === 2));
+  assert.equal(calls, 1, "the second caller joins the in-flight load instead of downloading 10y again");
+});
+
+test("network loads are throttled by the shared price gate", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const fetchFn = async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    active -= 1;
+    return textResponse(CSV);
+  };
+  const storage = fakeStorage();
+  const symbols = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH"];
+  const results = await Promise.all(symbols.map((s) => fetchPrices(s, { fetchFn, storage, sleep: noSleep })));
+  assert.ok(results.every((r) => r.ok), "all loads still succeed under the gate");
+  assert.ok(maxActive <= 3, `expected at most 3 concurrent network loads, saw ${maxActive}`);
+});
+
 test("concurrent challenge responses share one verification", async () => {
   let verifyCalls = 0;
-  let csvCalls = 0;
+  let verified = false;
   const fetchFn = async (url) => {
-    if (url.endsWith("/__verify")) { verifyCalls += 1; return textResponse("ok"); }
-    csvCalls += 1;
-    // First request for each of the three concurrent tickers is challenged;
-    // once verified, the refetches return CSV.
-    return textResponse(csvCalls <= 3 ? CHALLENGE_HTML : CSV, csvCalls <= 3 ? 403 : 200);
+    if (url.endsWith("/__verify")) {
+      verifyCalls += 1;
+      // Slow the verification so all three paced (200ms apart) first requests
+      // land while it is still in flight — they must join the same promise.
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      verified = true;
+      return textResponse("ok");
+    }
+    // Model the real cookie: challenged until verified, CSV afterwards.
+    return verified ? textResponse(CSV) : textResponse(CHALLENGE_HTML, 403);
   };
   const storage = fakeStorage();
   const results = await Promise.all([
