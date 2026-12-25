@@ -1,14 +1,14 @@
 # Assignment 1 — Equity Lens, the Analytics Engine
 
-Standalone package for the first iteration. No AI anywhere in this tier. It contains the data contracts, module boundaries, calculation rules, and fourteen build commands (C01–C14).
+Standalone package for the first iteration. No AI anywhere in this tier. It contains the data contracts, module boundaries, calculation rules, and the build commands (C01–C25).
 
-> **As built (version 1.1.0).** The original fourteen commands were built first, then three hardening follow-ups were added after live testing exposed gaps the terminal tests could not: C15 Stooq proof-of-work challenge solving, C16 Yahoo Finance chart fallback when Stooq fails, and C17 the Health `0/6` fix. This spec has been reconciled against the code as it stands — where the original text and the code disagree, the code wins and the correction is noted inline. `node --test` passes **154 tests** across 15 suites. The project is **not a git repository** (see §10).
+> **As built (manifest version still 1.1.0).** The original fourteen commands were built first, then three hardening follow-ups (C15 Stooq proof-of-work challenge solving, C16 Yahoo Finance chart fallback, C17 the Health `0/6` fix), then a second wave landed in commit `4499be3`: **price-only ETFs** (C18), a pure SVG **price chart with hover** (C19), **batched, progressively-rendered loading** (C20), a **watchlist** with sparklines and CSV import (C21), **market movers** (C22), and **CSV imports** for the watchlist and portfolio (C23). The newest work — a **shared price-request gate** throttling every network price load (C24) plus a **cache cap-check throttle** (C25) — is still **uncommitted** in the working tree (`git status` shows modified `src/sources/{cache,price-source}.js`, `src/ui/dashboard.js`, `README.md`, `test/price-source.test.js` and untracked `test/cache.test.js`). This spec has been reconciled against the code as it stands — where the original text and the code disagree, the code wins and the correction is noted inline. `node --test` passes **222 tests** across **25 test files**. The project **is a git repository** (see §10). The new features landed without a manifest version bump — bump `manifest.json` before packaging a release.
 
 ---
 
 ## 1. What this tier is for
 
-A stock research dashboard that runs entirely on deterministic code. Type a ticker, get its fundamentals, its return history, its technical position, a discounted cash flow valuation you can adjust by hand, and a portfolio that tracks what you own.
+A stock research dashboard that runs entirely on deterministic code. Type a ticker, get its fundamentals, its return history, its technical position, a discounted cash flow valuation you can adjust by hand, and a portfolio that tracks what you own. Around that core sit a persistent **watchlist** (right rail, with 7-day sparklines and day-change quotes), **market movers** (top gainers, losers and most-active names from a 45-ticker universe), and **CSV imports** for both the watchlist and the portfolio. Tickers with no SEC filing record — index ETFs such as SPYM — still load: prices, returns and technicals work, and only the SEC/valuation parts are marked unavailable.
 
 The teaching point is that a browser extension can do substantial real work with no model at all: fetch two public data sources, cache them, align dates correctly, compute, and render. Everything later tiers display or describe is produced here.
 
@@ -71,15 +71,19 @@ This deserved its own command and its own tests. It is the most likely place to 
 ## 4. File structure
 
 ```
-(working directory root — no git repo, no docs/ folder, no .gitignore)
+(working directory root — git repo, .gitignore present; docs/ holds demo-script.md)
 ├── manifest.json, README.md, icons/  (16/32/128 PNGs)
 ├── data/
 │   ├── fixtures/{prices-AAPL.json, prices-SPY.json, facts-AAPL.json, tickers.json}
-│   └── peers.json                  curated peer sets per ticker (8 keys)
+│   └── peers.json                  curated peer sets per ticker (9 keys: AAPL, MSFT, GOOGL, AMZN, NVDA, JPM, XOM, SPY, SPYM — plus a _comment)
+├── demo/                           video build scripts (build_video.py, build_short_video.py,
+│                                   generate_voiceover.py — edge-tts + ffmpeg); generated
+│                                   MP3/MP4/PNG artifacts are untracked
 ├── src/
 │   ├── background/service-worker.js  preflight probes only
 │   ├── lib/                          pure, Node-importable
 │   │   ├── csv.js                  parseStooqCsv
+│   │   ├── csv-table.js           generic header-aware CSV → row objects (watchlist + portfolio imports)
 │   │   ├── yahoo-chart.js          parseYahooChart — same candle shape as Stooq
 │   │   ├── series.js              annual series extraction from XBRL entries
 │   │   ├── metrics.js             derived metrics + healthScore
@@ -90,20 +94,28 @@ This deserved its own command and its own tests. It is the most likely place to 
 │   │   ├── valuation.js           growth-vs-valuation label, healthScore re-export
 │   │   ├── peers.js               peer comparison maths
 │   │   ├── portfolio.js           holdings, cost basis, profit and loss
+│   │   ├── portfolio-csv.js       importPortfolioCsv + PORTFOLIO_CSV_TEMPLATE
+│   │   ├── watchlist.js           list helpers, watchlistQuote, sparklineSvg, mergeWatchlistCsv
+│   │   ├── movers.js              MOVERS_UNIVERSE (45), moverFromCandles, rankMovers
+│   │   ├── price-chart.js         pure SVG price chart (labelled axes) + hover geometry
+│   │   ├── batch.js               mapBatched — bounded-concurrency, order-preserving, per-item failures isolated
 │   │   └── format.js              formatPct, formatMoney, formatCompact, formatDate, …
 │   ├── sources/                     the only network callers
-│   │   ├── price-source.js        fetchPrices — Stooq primary, Yahoo fallback
+│   │   ├── price-source.js        fetchPrices — Stooq primary, Yahoo fallback, shared price gate (C24)
 │   │   ├── stooq-verify.js        proof-of-work challenge: parse/solve/verify
-│   │   ├── sec-source.js          fetchTickerMap, fetchSubmissions, fetchConcept
+│   │   ├── sec-source.js          fetchTickerMap, fetchSubmissions, fetchConcept, lookupTicker
 │   │   ├── fundamentals.js        tag-chain fetch and assemble
-│   │   ├── cache.js               getCached, setCached, ttl keys, 500-entry cap
+│   │   ├── cache.js               getCached, setCached, ttl keys, 500-entry cap (check throttled, C25)
 │   │   ├── demo.js                fixture mode + settings (chrome.storage.sync)
-│   │   └── portfolio-store.js     el:portfolio in chrome.storage.local
+│   │   ├── portfolio-store.js     el:portfolio in chrome.storage.local
+│   │   ├── watchlist-store.js     el:watchlist in chrome.storage.local
+│   │   └── movers-source.js       fetchMovers — batched universe fetch + progressive re-ranking
 │   └── ui/
-│       ├── dashboard.html/js/css  the full-page app (5 tabs)
+│       ├── dashboard.html/js/css  the full-page app: 4 analysis tabs + always-visible portfolio,
+│       │                           right rail = watchlist + market movers
 │       ├── popup.html/js/css      ticker entry + open dashboard (no data fetching)
 │       └── options.html/js        benchmark, demo mode, clear cache
-└── test/                          15 suites, 154 tests: one per module + stooq-verify, yahoo-chart
+└── test/                          25 files, 222 tests (node --test reports suites: 0)
 ```
 
 ### Module rules, binding
@@ -114,6 +126,8 @@ This deserved its own command and its own tests. It is the most likely place to 
 4. No content script. No `activeTab`. **Five** host permissions (Stooq, `www.sec.gov`, `data.sec.gov`, `query1`/`query2.finance.yahoo.com`) — the two Yahoo hosts were added with the fallback in C16. Permissions: `storage` only.
 5. Tests run with `node --test` (or `node --test test/*.test.js`). No framework, no jsdom. Inject dependencies (fake `fetchFn`/`storage`) rather than mocking modules.
 6. Every calculation module takes plain data in and returns plain data out, so it is testable without a browser.
+7. **All price loads go through one budget.** `fetchPrices` network loads (Stooq → Yahoo) pass through the shared price gate in `price-source.js` — max 3 concurrent, starts paced ≥200 ms apart, in-flight dedupe per symbol. UI panels batch their quote loads with `mapBatched` at `QUOTE_BATCH_SIZE = 3` in `dashboard.js` to match. Cache hits bypass the gate entirely. See §5 (Batched loading) and C24.
+8. **Absent from the SEC ticker list ≠ bad symbol.** `lookupTicker` returns a price-only company (`cik: null, priceOnly: true`) for symbols the SEC list does not cover; the dashboard tries prices before declaring a symbol invalid. See C18.
 
 ---
 
@@ -193,6 +207,32 @@ Guard rails: a discount rate less than or equal to terminal growth is an invalid
 
 Storage lives in `src/sources/portfolio-store.js` under key `el:portfolio`, using `chrome.storage.local`. Settings (benchmark, demo mode) live under `el:settings` in `chrome.storage.sync` via `src/sources/demo.js`. Holdings never leave the machine and are never sent anywhere in this tier.
 
+### Price-only symbols (ETFs)
+
+The SEC company-tickers list covers registrants with filings; index ETFs such as SPYM have no per-ticker CIK or XBRL. `lookupTicker(map, ticker)` in `sec-source.js` therefore returns, for a non-empty symbol absent from the map, `{ ticker, cik: null, name: ticker, priceOnly: true }` (found tickers get `priceOnly: false`). The dashboard loads prices and fundamentals in parallel and only fails the whole load when **both** are gone: a price-only ticker renders the header, Returns, technicals and the price chart, with the Fundamentals tab explaining why SEC/valuation data is absent and the Valuation tab explaining why a DCF cannot be seeded. Only when both price sources fail for a price-only symbol does the error say the symbol could not be confirmed as traded. Peers use the same rule: a price-only peer (e.g. QQQ in SPY's set) is a valid row with null fundamentals if its prices loaded.
+
+### Batched loading and the shared price gate
+
+`mapBatched(items, fn, { concurrency, onSettled })` (`src/lib/batch.js`) runs `fn` over an array with at most `concurrency` calls in flight, returns results **in input order**, isolates per-item failures (a rejected item becomes a rejected entry in the results array, never aborting the batch), and calls `onSettled(settled, index)` as each item settles so the UI can repaint progressively instead of waiting for the slowest fetch. The dashboard uses `QUOTE_BATCH_SIZE = 3` for portfolio, watchlist and movers loads; `fetchMovers` defaults to 5 but the dashboard passes 3.
+
+On top of that, every **network** price load passes through one shared gate in `price-source.js` (`withPriceSlot`): `PRICE_FETCH_CONCURRENCY = 3` active loads at most, `PRICE_FETCH_MIN_INTERVAL_MS = 200` between load starts, and an in-flight map keyed by `SYMBOL|cached|fresh` so two panels requesting the same symbol at once share one download (only identical `fetchFn`/`storage` callers join). Cache hits never touch the gate. Without this, a cold start fired up to 15 concurrent price loads, which Stooq answered with proof-of-work challenges and Yahoo with 429s. Concurrent challenge responses share one verification, and `solveChallenge` caps attempts at `2^(4·difficulty + 3)` (8× expected work) so an absurd difficulty falls through to the Yahoo fallback instead of stalling the page.
+
+### Watchlist
+
+`src/lib/watchlist.js` (pure) + `src/sources/watchlist-store.js` (`el:watchlist` in `chrome.storage.local`). The list is an array of uppercase tickers, deduped and normalised on load. `watchlistQuote(candles)` takes the last two closes and returns `{ available, last, change, changePct, sparkCloses }` — the 7 most recent closes, for a pure-SVG `sparklineSvg`. Day change is latest close vs previous close (daily bars only; no intraday quotes). `addWatchlistItem` / `removeWatchlistItem` validate and return new arrays; `mergeWatchlistCsv(list, text)` imports a `ticker` column via the generic CSV-table parser, returning `{ added, duplicates, skipped }` with per-row reasons. The dashboard paints every row immediately in a loading state, resolves display names best-effort from the (cached) ticker map, then fills quotes row-by-row through `mapBatched` — a `watchlistRenderToken` discards stale paints. The right rail is collapsible ("Show less/more"), clicking a ticker loads it, and Refresh bypasses the price cache (`useCache: false`).
+
+### Market movers
+
+`src/lib/movers.js` (pure) + `src/sources/movers-source.js`. `MOVERS_UNIVERSE` is a frozen list of 45 liquid US stocks and broad ETFs. `moverFromCandles(ticker, candles)` returns `{ ticker, date, price, prevClose, changePct, volume }` from the last two closes, or null when the series cannot support a change. `rankMovers(entries, count = 5)` returns `{ gainers, losers, mostActive }` — gainers (`changePct > 0`, descending), losers (`changePct < 0`, ascending), most-active by latest volume (descending), ties broken by ticker. `fetchMovers({ useCache, concurrency, onSettled, fetchFn })` loads the universe with `mapBatched`, re-ranks the entries collected so far on every settle, and returns the final ranking. The dashboard repaints the three lists progressively; clicking a mover loads that ticker. Refresh bypasses the price cache.
+
+### Price chart
+
+`src/lib/price-chart.js` (pure): `priceChart(candles)` renders a labelled inline-SVG chart with date (X) and dollar (Y) axes and gridlines; `priceChartPoints` exposes the plotted geometry and `nearestPricePoint(points, x)` snaps a pointer position to the nearest daily bar. The dashboard binds hover on the `.hit-area` overlay and shows a tooltip with date, close, open/high/low and volume. Used in the Returns tab and in the price-only Fundamentals view.
+
+### CSV imports
+
+`src/lib/csv-table.js` is the shared generic parser: a header row maps columns to row objects (quoted fields, CRLF, duplicate/missing headers handled as typed failures, never throws). `portfolio-csv.js` builds on it: `importPortfolioCsv(holdings, text)` expects `ticker,shares,cost_basis`, merges into existing holdings (updating known tickers), and reports `{ added, updated, skipped: [{ row, reason }] }`; `PORTFOLIO_CSV_TEMPLATE` is the downloadable starter. The watchlist import uses the same parser through `mergeWatchlistCsv`. Both imports persist via their stores and repaint the panel; bad rows are skipped and reported, never fatal.
+
 ---
 
 ## 6. Caching
@@ -205,21 +245,24 @@ Storage lives in `src/sources/portfolio-store.js` under key `el:portfolio`, usin
 | `el:sub:<cik>` | 12 hours | submissions summary |
 | `el:con:<cik>:<tag>` | 24 hours | one XBRL concept response (404s are cached as `[]`) |
 | `el:portfolio` | — | holdings, `chrome.storage.local` (not TTL-cached) |
+| `el:watchlist` | — | watchlist tickers, `chrome.storage.local` (not TTL-cached) |
 | `el:settings` | — | `{ benchmark, demoMode }`, `chrome.storage.sync` |
 
-Entries are stored as `{ value, expiresAt, storedAt }`. Cap the cache at 500 `el:` entries and drop the oldest (by `storedAt`) when exceeded. Handle a quota error by clearing `el:px:` entries first, then retrying once, since those are the cheapest to refetch.
+Entries are stored as `{ value, expiresAt, storedAt }`. Cap the cache at 500 `el:` entries and drop the oldest (by `storedAt`) when exceeded. Handle a quota error by clearing `el:px:` entries first, then retrying once, since those are the cheapest to refetch. The full-storage cap scan runs at most **every 25 writes** (`writesSinceCapCheck` in `cache.js`) — scanning every `el:` entry, including 10y candle arrays, on every quote write made a cold watchlist/portfolio load crawl; the cap is a safety valve, not a correctness rule.
 
 ---
 
 ## 7. Fixture and demo mode
 
-Required, not optional. `data/fixtures/` holds AAPL and SPY price series, a small set of Apple concept responses, and the ticker map. **As built, these are locally generated SAMPLE fixtures** (each file says so in its header — the live Stooq fetch was bot-blocked in the build sandbox), shaped like the real SEC/Stooq responses but with realistic Apple-like figures, not live filings. Demo mode serves everything from fixtures with no network calls at all (fixtures load via `chrome.runtime.getURL`, declared as `web_accessible_resources`), and the UI shows a visible "Demo data" badge. Demo ships AAPL fundamentals and AAPL+SPY prices only; other tickers report `no_demo_data` and peers without fixtures are shown as missing rather than estimated. This means a demo never depends on a live third party, which is the lesson from the last project.
+Required, not optional. `data/fixtures/` holds AAPL and SPY price series (1,034 candles each, 2023-01-03 → 2026-12-18), a small set of Apple concept responses (10 concepts), and the ticker map. **As built, these are locally generated SAMPLE fixtures** (each file says so in its header — the live Stooq fetch was bot-blocked in the build sandbox), shaped like the real SEC/Stooq responses but with realistic Apple-like figures, not live filings. Demo mode serves everything from fixtures with no network calls at all (fixtures load via `chrome.runtime.getURL`, declared as `web_accessible_resources`), and the UI shows a visible "Demo data" badge. Demo ships AAPL fundamentals and AAPL+SPY prices only; other tickers report `no_demo_data` and peers without fixtures are shown as missing rather than estimated. This means a demo never depends on a live third party, which is the lesson from the last project.
+
+The demo walkthrough also exists as video tooling in `demo/`: `build_video.py` and `build_short_video.py` assemble headless-Chrome screenshots and designed slides with an edge-tts neural voiceover and ffmpeg; `generate_voiceover.py` produces the voiceover MP3. Generated MP3/MP4/PNG artifacts and `walkthrough/` are untracked — do not commit them unless a release intentionally ships a video.
 
 ---
 
 ## 8. Surfaces
 
-**Dashboard page** (`src/ui/dashboard.html`, opened in a tab): a ticker input, then tabs for Fundamentals, Returns, Valuation, Peers, Portfolio. Charts drawn with plain SVG — no chart library, since there are no dependencies. Line charts for fundamentals, a coloured grid for the monthly heatmap, a table for the sensitivity matrix, bars for yearly returns. The header names the data source (`SEC EDGAR · Stooq` or `SEC EDGAR · Yahoo Finance prices (fallback)`), a banner appears when Yahoo served the prices (`Live data loaded for … — prices via Yahoo Finance fallback (Stooq was unavailable).`), and a failed price load shows the combined Stooq + Yahoo failure detail.
+**Dashboard page** (`src/ui/dashboard.html`, opened in a tab): a ticker input, then tabs for Fundamentals, Returns, Valuation and Peers — the tab bar and panels are hidden until a ticker loads. The **Portfolio** section is not a tab: it sits below the layout and is always visible, repainting progressively as prices arrive (`mapBatched`, `onSettled`). A fixed full-height **right rail** holds the watchlist (add form, CSV import/template/refresh, collapsible list with sparklines) above **market movers** (gainers / losers / most active, with its own refresh). Charts drawn with plain SVG — no chart library, since there are no dependencies. Line charts for fundamentals, the labelled price chart with hover tooltip for Returns (and price-only Fundamentals), a coloured grid for the monthly heatmap, a table for the sensitivity matrix, bars for yearly returns. The header names the data source (`SEC EDGAR · Stooq` or `SEC EDGAR · Yahoo Finance prices (fallback)`; price-only tickers show `Prices only · …`), a banner appears when Yahoo served the prices (`Live data loaded for … — prices via Yahoo Finance fallback (Stooq was unavailable).`) or for a price-only load, and a failed price load shows the combined Stooq + Yahoo failure detail. `?ticker=` deep-links a ticker on open. Peers load lazily when the Peers tab is first opened for a ticker.
 
 **Popup**: a doorway, not the app. As built it fetches **no data** — a ticker form, quick-pick tickers, an "Open dashboard" button (ticker prefilled via `?ticker=`), a Settings shortcut, a Demo badge, and one line: holding count plus the benchmark symbol. (The original "price, fundamentals headline, health label" popup was not built.)
 
@@ -229,9 +272,9 @@ Required, not optional. `data/fixtures/` holds AAPL and SPY price series, a smal
 
 ## 9. Acceptance checklist
 
-Status as built. Items marked ✅ are covered by the test suite (154 tests) or by inspection of the code; the two live items still need a manual retest after reloading the unpacked extension at version 1.1.0 (host permissions changed, so Chrome requires a reload).
+Status as built. Items are covered by the test suite (222 tests, 25 files) or by inspection of the code; live retests in Chrome still need a manual pass after reloading the unpacked extension (the throttling changes are uncommitted, and the manifest version was not bumped, so a reload is what picks them up).
 
-- [x] A real ticker loads fundamentals, returns, technicals and a DCF valuation *(live retest pending — see §10 note)*
+- [x] A real ticker loads fundamentals, returns, technicals and a DCF valuation *(live retest pending)*
 - [x] A metric whose tags all miss renders as unavailable with the tags listed, never as zero
 - [x] A non-calendar fiscal year company displays its own fiscal year labels
 - [x] The heatmap shows null months as blank, not as zero percent (including single-candle months)
@@ -239,21 +282,26 @@ Status as built. Items marked ✅ are covered by the test suite (154 tests) or b
 - [x] A portfolio holding without a price is reported as missing, not counted as zero
 - [x] Demo mode works fully offline with the badge visible (AAPL fundamentals, AAPL/SPY prices)
 - [x] No `NaN` or `Infinity` can reach the DOM — formatters return `—` for bad input; parsers/calculators return typed failures
-- [x] `node --test` passes — **154 tests, 15 suites**
+- [x] `node --test` passes — **222 tests, 25 files**
 - [x] No content script, no `activeTab`, five host permissions (Stooq + 2 SEC + 2 Yahoo)
 - [x] Stooq HTTP 403 is only reported as `stooq_blocked` after the body has been checked for a solvable challenge; a solvable challenge is completed and retried (up to two rounds)
 - [x] When Stooq fails, Yahoo `query2` then `query1` are tried and the dashboard attributes Yahoo prices
 - [x] Health score reflects actual SEC figures (not `0/6` with `actual: null`) for a live ticker
-- [ ] Live NVDA retest in Chrome after reloading v1.1.0: Health, Returns, technicals, DCF margin of safety, peers and portfolio populate from loaded prices
+- [x] A price-only ETF (SPYM) loads prices, returns and technicals with fundamentals/valuation marked unavailable; a bogus symbol is rejected only after both price sources fail
+- [x] Watchlist persists (`el:watchlist`), shows sparklines and latest-vs-previous-close change, imports CSV, and fills quotes progressively
+- [x] Market movers rank a 45-ticker universe into top-5 gainers/losers/most-active, re-ranking progressively as prices land
+- [x] Portfolio CSV import merges/updates holdings and reports skipped rows; watchlist CSV import reports added/duplicates/skipped
+- [x] Price loads are throttled: at most 3 concurrent network loads, ≥200 ms pacing, in-flight dedupe per symbol; the cache cap check runs at most every 25 writes
+- [ ] Live NVDA retest in Chrome after reloading: Health, Returns, technicals, DCF margin of safety, peers, watchlist, movers and portfolio populate from loaded prices
 
 ## 10. Submission
 
-**As built: this project is not a git repository** — no commits, no tag, no archive have been made. The version in `manifest.json` is `1.1.0` (bumped from `0.1.0` when the Yahoo host permissions were added). Initialise a repository and tag `v1.0-assignment-1` only when a release is actually being packaged; until then the working directory is the deliverable. The commands below are retained for that future step:
+**As built: this project is a git repository** (`main`, remote `origin`). History: `21a02b9` initial commit → `affd161` "Equity Lens v1.1.0 — as-built Chrome extension (Assignment 1)" → `ad82a6c` live demo package → `4499be3` price-only ETFs, watchlist, market movers, batched loading (29 files, 219 tests at the time). The manifest version is still `1.1.0` — it was bumped from `0.1.0` when the Yahoo host permissions were added, and the `4499be3` wave plus the uncommitted throttling work did **not** bump it. The throttling changes (price gate, `QUOTE_BATCH_SIZE` 3, cache cap throttle) and the new `test/cache.test.js` are uncommitted in the working tree; commit them separately before/after the doc updates, and keep generated `demo/` artifacts (MP3/MP4/PNGs, `walkthrough/`, `__pycache__/`) out of the commit unless a release intentionally ships a video. Before packaging a release: bump `manifest.json`, then tag and archive:
 
 ```bash
-git add -A && git commit -m "feat: stock fundamentals, returns and DCF analytics dashboard"
-git tag v1.0-assignment-1
-git archive --format=zip --output=equity-lens-a1.zip v1.0-assignment-1
+git add -A && git commit -m "feat: shared price gate + cache cap throttle"
+git tag v1.1.0-assignment-1   # or v1.2.0 once the version is bumped
+git archive --format=zip --output=equity-lens-a1.zip v1.1.0-assignment-1
 ```
 
 In the write-up, name the decisions that matter: the tag fallback chain, using per-concept requests instead of the all-facts endpoint, solving Stooq's proof-of-work challenge instead of treating every 403 as a block, and falling back to the unauthenticated Yahoo chart API (the JS equivalent of `yfinance`) rather than giving up on prices. All four are engineering judgment a reviewer can evaluate.
@@ -278,6 +326,18 @@ When Stooq fails for any reason (block, failed challenge, outage), `fetchPrices`
 ### 11.3 Health `0/6` fix (C17)
 
 `healthScore()` expected computed metrics (`revenue_growth_yoy`, `net_margin`, …) but was called with raw SEC fundamentals, whose entries only contain series — so every criterion missed and Health showed `0/6` with `actual: null`. Two fixes: the dashboard now passes `state.computed` (the `computeMetrics()` result), and `healthScore()` itself detects the raw shape and runs it through `computeMetrics()` first, so the bug cannot recur from another caller.
+
+### 11.4 Price-only ETFs (C18)
+
+`lookupTicker` returns a price-only company for symbols absent from the SEC ticker list; the dashboard fetches prices and fundamentals in parallel and only fails when both are missing. Fundamentals/Valuation tabs explain the absence instead of erroring, and peers keep price-only rows. This fixed SPYM (and similar ETFs) rendering as a load failure.
+
+### 11.5 Watchlist, movers, batched loading (C20–C22)
+
+The right rail renders watchlist rows immediately and fills quotes progressively via `mapBatched` + `onSettled`; movers re-rank on every settle. The portfolio section moved out of the tab set and became always-visible, painting its shell first and re-painting as each price lands. All three panels share `QUOTE_BATCH_SIZE = 3` (was 5 in the first wave).
+
+### 11.6 Shared price gate and cache cap throttle (C24–C25, uncommitted)
+
+A cold start used to fire up to 15 concurrent price loads (watchlist + portfolio + movers), provoking Stooq challenges and Yahoo 429s. `fetchPrices` network loads now pass through a single gate: max 3 concurrent, ≥200 ms between starts, in-flight dedupe per symbol + cache mode; cache hits bypass it. `setCached` checks the 500-entry cap at most every 25 writes, since each check scans all `el:` entries. `QUOTE_BATCH_SIZE` was lowered from 5 to 3 to match the gate.
 
 ## Sources
 

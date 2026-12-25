@@ -83,8 +83,12 @@ get prices; the rest are shown as unavailable rather than invented.
   and one in-flight verification is shared per fetch function (`WeakMap`) — a success is
   cached for the page's life and failures are cleared so a later call can retry.
 - Multi-ticker fetches (portfolio, watchlist, movers) run through a bounded-concurrency pool
-  (`mapBatched`, concurrency 5): results stay in input order, one failure never blocks the
-  others, and each settled quote repaints its panel immediately.
+  (`mapBatched`, concurrency 3): results stay in input order, one failure never blocks the
+  others, and each settled quote repaints its panel immediately. On top of that, one shared
+  price gate caps *network* loads at 3 concurrent and paces starts 200 ms apart across all
+  three panels, and concurrent requests for the same ticker share a single in-flight load —
+  so a cold cache no longer fires 15 simultaneous Stooq/Yahoo requests (which trips Stooq's
+  challenge and Yahoo 429s). Cache hits bypass the gate entirely.
 - Cache (`el:` prefix in `chrome.storage.local`): prices 6h, submissions 12h, ticker map and
   concepts 24h; 500-entry cap, price entries evicted first on quota pressure. Movers' Refresh
   bypasses the price cache; portfolio Refresh prices currently reuses it.
@@ -94,7 +98,7 @@ get prices; the rest are shown as unavailable rather than invented.
 ## Tests
 
 ```powershell
-node --test test/*.test.js   # 219 tests
+node --test test/*.test.js   # 222 tests
 ```
 
 Pure logic lives in `src/lib/*` (no `chrome`, `window`, `fetch`, or `document`); only
